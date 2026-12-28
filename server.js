@@ -450,13 +450,6 @@ function namedDirectUrl(url, filename) {
   return '';
 }
 
-// 部分手机浏览器的下载管理器会带上本站 Referer，而夸克/UC CDN 会按 Referer
-// 返回 403。对这种浏览器，主下载改走服务器代理（与“多线程”同一通道），
-// 普通浏览器仍保留 CDN 直链。
-function preferServerDownload(req) {
-  const ua = String(req.headers['user-agent'] || '');
-  return /(MQQBrowser|QQBrowser|QBWebView|QQ\/|UCBrowser|UCWEB|Quark|BaiduBrowser|BaiduBoxApp|baiduboxapp|MicroMessenger|SogouMobileBrowser|VivoBrowser|MiuiBrowser|HuaweiBrowser|HeyTapBrowser|OPPOBrowser)/i.test(ua);
-}
 
 /* ------------------------------ 参数校验 ------------------------------ */
 
@@ -1653,7 +1646,6 @@ async function handleApi(req, res, url) {
     const rawUrl = await resolveWithRefresh(client,
       { fid: p.fid, token: p.fidToken, name: p.name }, p.pdirFid);
     const namedUrl = namedDirectUrl(rawUrl, p.name);
-    const proxyPreferred = preferServerDownload(req);
     const streamPath = makeStreamToken({
       url: rawUrl,
       name: p.name,
@@ -1662,15 +1654,15 @@ async function handleApi(req, res, url) {
       referer: client.referer,
       cookie: ''
     });
-    const downloadStreamPath = proxyPreferred
-      ? streamPath + (streamPath.indexOf('?') >= 0 ? '&' : '?') + 'threads=4'
-      : streamPath;
+    // 主“下载”按钮与“多线程”按钮共用同一套服务器多线程流。
+    const downloadStreamPath = streamPath +
+      (streamPath.indexOf('?') >= 0 ? '&' : '?') + 'threads=4';
     return json(res, 200, {
       ok: true,
       url: rawUrl,
       namedUrl: namedUrl || rawUrl,
       named: !!namedUrl,
-      useStream: proxyPreferred,
+      useStream: true,
       streamPath: downloadStreamPath,
       copyUrl: rawUrl,
       proxyUrl: downloadStreamPath,
@@ -1679,13 +1671,79 @@ async function handleApi(req, res, url) {
   }
 
   if (pathname === '/api/stream') {
-    if (req.method !== 'GET') return json(res, 405, { ok: false, error: '方法不允许' });
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      return json(res, 405, { ok: false, error: '方法不允许' });
+    }
     const token = q.get('t') || '';
     const item = unsealState(token);
     if (!item || item.kind !== 'stream' || !item.url || !Number.isFinite(item.exp) ||
         item.exp <= Date.now()) {
       res.writeHead(410, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('下载地址已过期，请回到页面重新点击下载');
+      res.end(req.method === 'HEAD' ? '' : '下载地址已过期，请回到页面重新点击下载');
+      return;
+    }
+
+    // 浏览器下载管理器常先发 HEAD 获取文件名和大小。这里返回与 GET 一致的
+    // 头信息，但不传输正文，避免下载任务一直停在 0B。
+    if (req.method === 'HEAD') {
+      const headers = streamBaseHeaders(item);
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT);
+      try {
+        let up = null;
+        try {
+          up = await fetch(item.url, {
+            method: 'HEAD',
+            headers,
+            redirect: 'follow',
+            signal: controller.signal
+          });
+        } catch (e) {
+          up = null;
+        }
+        let usedRange = false;
+        if (!up || !up.ok) {
+          usedRange = true;
+          up = await fetch(item.url, {
+            headers: Object.assign({}, headers, { Range: 'bytes=0-0' }),
+            redirect: 'follow',
+            signal: controller.signal
+          });
+        }
+        if (!up || (!up.ok && up.status !== 206)) {
+          res.writeHead(up ? up.status : 502, {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Cache-Control': 'no-store'
+          });
+          res.end();
+          return;
+        }
+        let length = '';
+        if (usedRange && up.status === 206) {
+          const m = /\/(\d+)\s*$/.exec(up.headers.get('content-range') || '');
+          if (m) length = m[1];
+        }
+        if (!length) length = up.headers.get('content-length') || '';
+        const outHeaders = {
+          'Content-Type': up.headers.get('content-type') || 'application/octet-stream',
+          'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(item.name),
+          'Cache-Control': 'no-store',
+          'Accept-Ranges': 'bytes'
+        };
+        if (length) outHeaders['Content-Length'] = length;
+        res.writeHead(usedRange ? 200 : up.status, outHeaders);
+        res.end();
+        if (usedRange && up.body) {
+          try { await up.body.cancel(); } catch (e) { /* ignore */ }
+        }
+      } catch (e) {
+        if (!res.headersSent) {
+          res.writeHead(502, { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' });
+          res.end();
+        }
+      } finally {
+        clearTimeout(timer);
+      }
       return;
     }
 
