@@ -7,6 +7,8 @@ services:
     startCommand: node server.js
     healthCheckPath: /api/health
     envVars:
+      - key: SESSION_SECRET
+        generateValue: true
       - key: NODE_VERSION
         value: "22"
       - key: BAIDU_STREAM_THREADS

@@ -16,11 +16,24 @@ const http = require('http');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
+const zlib = require('zlib');
 const { Readable } = require('stream');
 
 const PORT = Number(process.env.PORT) || 3000;
 const HOST = process.env.HOST || '0.0.0.0';
 const PUBLIC_DIR = path.join(__dirname, 'public');
+
+// Vercel 函数实例之间不共享内存，所以百度登录态、扫码状态和下载 token
+// 都不再保存在进程内存里：登录态和扫码状态放进加密 Cookie，下载 token 放进加密查询参数。
+// 生产环境必须设置 SESSION_SECRET；本地开发允许回退到固定的开发密钥。
+const REQUIRE_SESSION_SECRET = Boolean(
+  process.env.VERCEL || process.env.RENDER || process.env.NODE_ENV === 'production'
+);
+const SESSION_SECRET = process.env.SESSION_SECRET ||
+  (REQUIRE_SESSION_SECRET ? '' : 'quark-uc-web-local-dev-only');
+const SESSION_KEY = SESSION_SECRET
+  ? crypto.createHash('sha256').update(SESSION_SECRET).digest()
+  : null;
 
 const QUARK_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 ' +
   '(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
@@ -73,6 +86,48 @@ function getCookie(req, name) {
     if (part.slice(0, idx).trim() === name) return part.slice(idx + 1).trim();
   }
   return '';
+}
+
+function isSecureRequest(req) {
+  const proto = String(req.headers['x-forwarded-proto'] || '')
+    .split(',')[0].trim().toLowerCase();
+  return proto === 'https' || !!(req.socket && req.socket.encrypted);
+}
+
+function cookieHeader(req, name, value, maxAgeSeconds) {
+  let line = name + '=' + value + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=' +
+    Math.max(0, Math.floor(maxAgeSeconds));
+  if (isSecureRequest(req)) line += '; Secure';
+  return line;
+}
+
+function clearCookieHeader(req, name) {
+  return cookieHeader(req, name, '', 0);
+}
+
+function sealState(obj) {
+  if (!SESSION_KEY) throw new Error('SESSION_SECRET 未配置');
+  const raw = zlib.deflateRawSync(Buffer.from(JSON.stringify(obj), 'utf8'));
+  const iv = crypto.randomBytes(12);
+  const cipher = crypto.createCipheriv('aes-256-gcm', SESSION_KEY, iv);
+  const enc = Buffer.concat([cipher.update(raw), cipher.final()]);
+  return 'v1.' + Buffer.concat([iv, cipher.getAuthTag(), enc]).toString('base64url');
+}
+
+function unsealState(token) {
+  if (!SESSION_KEY) return null;
+  try {
+    const s = String(token || '');
+    if (s.slice(0, 3) !== 'v1.') return null;
+    const buf = Buffer.from(s.slice(3), 'base64url');
+    if (buf.length < 29) return null;
+    const decipher = crypto.createDecipheriv('aes-256-gcm', SESSION_KEY, buf.subarray(0, 12));
+    decipher.setAuthTag(buf.subarray(12, 28));
+    const raw = Buffer.concat([decipher.update(buf.subarray(28)), decipher.final()]);
+    return JSON.parse(zlib.inflateRawSync(raw).toString('utf8'));
+  } catch (e) {
+    return null;
+  }
 }
 
 function readJsonBody(req, limit) {
@@ -479,9 +534,8 @@ const BAIDU_WXLIST_UA = 'netdisk';
 const BAIDU_DL_UA = 'pan.baidu.com';
 const BAIDU_SESSION_TTL = 2 * 60 * 60 * 1000;
 const STREAM_TOKEN_TTL = 2 * 60 * 60 * 1000;
-
-const baiduSessions = new Map();
-const streamTokens = new Map();
+const BAIDU_SESSION_COOKIE = 'pansess';
+const BAIDU_QR_COOKIE = 'panqr';
 
 function baiduToken(pwdId) {
   const t = String(pwdId || '').trim();
@@ -968,23 +1022,24 @@ async function resolveBaiduDownload(opts) {
   return { url: dlink, username: tpl.username };
 }
 
-function baiduSessionRecord(req) {
-  const sid = getCookie(req, 'pansid');
-  if (!sid) return null;
-  const hit = baiduSessions.get(sid);
-  if (!hit) return null;
-  if (hit.exp <= Date.now()) {
-    baiduSessions.delete(sid);
-    return null;
-  }
-  hit.exp = Date.now() + BAIDU_SESSION_TTL;
-  return { sid, entry: hit };
+function baiduSessionFromReq(req) {
+  const token = getCookie(req, BAIDU_SESSION_COOKIE);
+  if (!token) return null;
+  const data = unsealState(token);
+  if (!data || data.kind !== 'baidu-session' || !data.cookie ||
+      !Number.isFinite(data.exp) || data.exp <= Date.now()) return null;
+  return { cookie: data.cookie, username: data.username || '', exp: data.exp };
 }
 
-function baiduSessionFromReq(req) {
-  const rec = baiduSessionRecord(req);
-  if (!rec || !rec.entry.cookie) return null;
-  return { sid: rec.sid, cookie: rec.entry.cookie, username: rec.entry.username, exp: rec.entry.exp };
+function baiduSessionCookie(req, cookie, username) {
+  const exp = Date.now() + BAIDU_SESSION_TTL;
+  const token = sealState({
+    kind: 'baidu-session',
+    cookie,
+    username: username || '',
+    exp
+  });
+  return cookieHeader(req, BAIDU_SESSION_COOKIE, token, BAIDU_SESSION_TTL / 1000);
 }
 
 function requireBaiduSession(req) {
@@ -995,37 +1050,44 @@ function requireBaiduSession(req) {
   return sess;
 }
 
-function baiduEvictSessions() {
-  if (baiduSessions.size < 100) return;
-  const now = Date.now();
-  for (const [k, v] of baiduSessions) if (v.exp <= now) baiduSessions.delete(k);
-  while (baiduSessions.size >= 100) {
-    const first = baiduSessions.keys().next();
-    if (first.done) break;
-    baiduSessions.delete(first.value);
-  }
-}
-
-function baiduGetOrCreateRecord(req) {
-  const rec = baiduSessionRecord(req);
-  if (rec) return { sid: rec.sid, entry: rec.entry, isNew: false };
-  baiduEvictSessions();
-  const sid = crypto.randomBytes(24).toString('hex');
-  const entry = { cookie: '', username: '', exp: Date.now() + BAIDU_SESSION_TTL, qr: null };
-  baiduSessions.set(sid, entry);
-  return { sid, entry, isNew: true };
-}
-
-function baiduSidCookieHeader(sid) {
-  return 'pansid=' + sid + '; Path=/; HttpOnly; SameSite=Lax; Max-Age=7200';
-}
-
 /* ------------------------------ 百度扫码登录 ------------------------------ */
 // 链路：
 //   1. getqrcode 取二维码 + sign（channel_id），同时保留它下发的 BAIDUID 会话
 //   2. unicast 长轮询扫码状态，确认后拿到临时凭证 v
 //   3. qrbdusslogin 用 v 换 BDUSS/STOKEN（逐跳收集 Set-Cookie），再访问网盘激活
-// 二维码与会话状态只存在内存里，按浏览器 pansid 会话隔离。
+// 二维码的中间状态放在加密的 panqr Cookie 里，登录成功后换发 pansess Cookie。
+// 这样即使 Vercel 把请求分到不同函数实例，扫码流程也不会丢状态。
+
+function baiduQrStateFromReq(req) {
+  const token = getCookie(req, BAIDU_QR_COOKIE);
+  if (!token) return null;
+  const data = unsealState(token);
+  if (!data || data.kind !== 'baidu-qr' || !data.token) return null;
+  const qr = {
+    token: String(data.token),
+    gid: data.gid || '',
+    jar: new Map(Array.isArray(data.jar) ? data.jar : []),
+    createdAt: Number(data.createdAt) || 0,
+    expiresIn: Number(data.expiresIn) || 120,
+    imgUrl: '',
+    busy: false
+  };
+  if (Date.now() - qr.createdAt > qr.expiresIn * 1000 + 5000) return null;
+  return qr;
+}
+
+function baiduQrCookie(req, qr) {
+  const payload = {
+    kind: 'baidu-qr',
+    token: qr.token,
+    gid: qr.gid || '',
+    jar: Array.from(qr.jar.entries()),
+    createdAt: qr.createdAt,
+    expiresIn: qr.expiresIn
+  };
+  const remaining = Math.ceil((qr.createdAt + (qr.expiresIn + 5) * 1000 - Date.now()) / 1000);
+  return cookieHeader(req, BAIDU_QR_COOKIE, sealState(payload), Math.max(0, remaining));
+}
 
 function collectSetCookies(res, jar) {
   const list = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : [];
@@ -1250,14 +1312,10 @@ async function baiduQrPoll(qr) {
 }
 
 function makeStreamToken(info) {
-  const token = crypto.randomBytes(24).toString('hex');
-  streamTokens.set(token, Object.assign({}, info, { exp: Date.now() + STREAM_TOKEN_TTL }));
-  if (streamTokens.size > 1000) {
-    const now = Date.now();
-    for (const [k, v] of streamTokens) if (v.exp <= now) streamTokens.delete(k);
-    if (streamTokens.size > 1000) streamTokens.clear();
-  }
-  return '/api/stream?t=' + token;
+  const payload = Object.assign({ kind: 'stream' }, info, {
+    exp: Date.now() + STREAM_TOKEN_TTL
+  });
+  return '/api/stream?t=' + sealState(payload);
 }
 
 /* ------------------------------ 流式下载（单连接 / 多线程 Range） ------------------------------ */
@@ -1424,11 +1482,8 @@ async function handleApi(req, res, url) {
 
   if (pathname === '/api/baidu/qr/start') {
     if (req.method !== 'POST') return json(res, 405, { ok: false, error: '方法不允许' });
-    const rec = baiduGetOrCreateRecord(req);
     const qr = await baiduQrStart();
     const image = await baiduQrImageDataUrl(qr);
-    rec.entry.qr = qr;
-    const extra = rec.isNew ? { 'Set-Cookie': baiduSidCookieHeader(rec.sid) } : undefined;
     return json(res, 200, {
       ok: true,
       status: 'waiting',
@@ -1436,49 +1491,46 @@ async function handleApi(req, res, url) {
       imgUrl: qr.imgUrl,
       expiresIn: qr.expiresIn,
       message: '请用百度网盘 App 扫码并确认登录'
-    }, extra);
+    }, { 'Set-Cookie': baiduQrCookie(req, qr) });
   }
 
   if (pathname === '/api/baidu/qr/poll') {
     if (req.method !== 'GET') return json(res, 405, { ok: false, error: '方法不允许' });
-    const rec = baiduSessionRecord(req);
-    if (!rec || !rec.entry.qr) {
+    const qr = baiduQrStateFromReq(req);
+    if (!qr) {
       return json(res, 200, { ok: true, status: 'idle', message: '请先生成二维码' });
     }
-    const qr = rec.entry.qr;
     const r = await baiduQrPoll(qr);
     if (r.status === 'success') {
-      // 轮询期间用户可能刷新/取消了二维码，旧二维码的成功结果不能覆盖新会话
-      if (rec.entry.qr !== qr) {
-        return json(res, 200, {
-          ok: true,
-          status: 'waiting',
-          message: '二维码已被刷新，请用最新的二维码登录'
-        });
-      }
-      rec.entry.cookie = r.cookie;
-      rec.entry.username = r.username || '';
-      rec.entry.qr = null;
-      rec.entry.exp = Date.now() + BAIDU_SESSION_TTL;
       return json(res, 200, {
         ok: true,
         status: 'success',
         login: true,
-        username: rec.entry.username,
-        message: '登录成功' + (rec.entry.username ? '：' + rec.entry.username : '')
+        username: r.username || '',
+        message: '登录成功' + (r.username ? '：' + r.username : '')
+      }, {
+        'Set-Cookie': [
+          baiduSessionCookie(req, r.cookie, r.username),
+          clearCookieHeader(req, BAIDU_QR_COOKIE)
+        ]
       });
     }
-    if (r.status === 'expired' || r.status === 'error') {
-      rec.entry.qr = null;
+    if (r.status === 'waiting') {
+      // 长轮询期间百度可能更新 Cookie，要把新的二维码状态写回浏览器
+      return json(res, 200, Object.assign({ ok: true }, r), {
+        'Set-Cookie': baiduQrCookie(req, qr)
+      });
     }
-    return json(res, 200, Object.assign({ ok: true }, r));
+    return json(res, 200, Object.assign({ ok: true }, r), {
+      'Set-Cookie': clearCookieHeader(req, BAIDU_QR_COOKIE)
+    });
   }
 
   if (pathname === '/api/baidu/qr/cancel') {
     if (req.method !== 'POST') return json(res, 405, { ok: false, error: '方法不允许' });
-    const rec = baiduSessionRecord(req);
-    if (rec) rec.entry.qr = null;
-    return json(res, 200, { ok: true });
+    return json(res, 200, { ok: true }, {
+      'Set-Cookie': clearCookieHeader(req, BAIDU_QR_COOKIE)
+    });
   }
 
   if (pathname === '/api/baidu/cookie') {
@@ -1507,22 +1559,23 @@ async function handleApi(req, res, url) {
       const body = await readJsonBody(req);
       const cookie = normalizeBaiduCookie(body && body.cookie);
       const info = await baiduSessionInfo(cookie);
-      const rec = baiduGetOrCreateRecord(req);
-      rec.entry.cookie = cookie;
-      rec.entry.username = info.username;
-      rec.entry.qr = null;
-      rec.entry.exp = Date.now() + BAIDU_SESSION_TTL;
       return json(res, 200, {
         ok: true,
         login: true,
         username: info.username
-      }, rec.isNew ? { 'Set-Cookie': baiduSidCookieHeader(rec.sid) } : undefined);
+      }, {
+        'Set-Cookie': [
+          baiduSessionCookie(req, cookie, info.username),
+          clearCookieHeader(req, BAIDU_QR_COOKIE)
+        ]
+      });
     }
     if (req.method === 'DELETE') {
-      const sid = getCookie(req, 'pansid');
-      if (sid) baiduSessions.delete(sid);
       return json(res, 200, { ok: true }, {
-        'Set-Cookie': 'pansid=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0'
+        'Set-Cookie': [
+          clearCookieHeader(req, BAIDU_SESSION_COOKIE),
+          clearCookieHeader(req, BAIDU_QR_COOKIE)
+        ]
       });
     }
     return json(res, 405, { ok: false, error: '方法不允许' });
@@ -1610,9 +1663,9 @@ async function handleApi(req, res, url) {
   if (pathname === '/api/stream') {
     if (req.method !== 'GET') return json(res, 405, { ok: false, error: '方法不允许' });
     const token = q.get('t') || '';
-    const item = streamTokens.get(token);
-    if (!item || item.exp <= Date.now()) {
-      if (item) streamTokens.delete(token);
+    const item = unsealState(token);
+    if (!item || item.kind !== 'stream' || !item.url || !Number.isFinite(item.exp) ||
+        item.exp <= Date.now()) {
       res.writeHead(410, { 'Content-Type': 'text/plain; charset=utf-8' });
       res.end('下载地址已过期，请回到页面重新点击下载');
       return;
@@ -1729,47 +1782,87 @@ function serveStatic(req, res, url) {
   });
 }
 
-/* ------------------------------ 服务器 ------------------------------ */
+/* ------------------------------ API 入口（本地与 Vercel 共用） ------------------------------ */
 
-const server = http.createServer(async (req, res) => {
+async function handleApiHttp(req, res, urlOrPath) {
   let url;
   try {
-    url = new URL(req.url, 'http://localhost');
+    if (urlOrPath instanceof URL) {
+      url = urlOrPath;
+    } else {
+      url = new URL(req.url || '/', 'http://localhost');
+      if (typeof urlOrPath === 'string') url.pathname = urlOrPath;
+    }
+    // Vercel 的 Node 函数有时会额外提供 req.query，作为查询串的兜底
+    if (req.query && typeof req.query === 'object') {
+      for (const [key, value] of Object.entries(req.query)) {
+        if (!url.searchParams.has(key)) {
+          url.searchParams.set(key, Array.isArray(value) ? String(value[0]) : String(value));
+        }
+      }
+    }
   } catch (e) {
     res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
     res.end('Bad Request');
     return;
   }
 
-  if (url.pathname.startsWith('/api/')) {
-    if (rateLimited(clientIp(req))) {
-      json(res, 429, { ok: false, error: '请求过于频繁，请稍后再试' });
-      return;
-    }
-    try {
-      await handleApi(req, res, url);
-    } catch (e) {
-      if (res.headersSent) {
-        try { res.destroy(); } catch (err) { /* ignore */ }
-        return;
-      }
-      const status = e instanceof ApiError && e.status && e.status >= 400 ? e.status : 200;
-      const message = e && e.message ? e.message : '服务器错误';
-      const payload = { ok: false, error: message };
-      if (e && e.code) payload.code = e.code;
-      json(res, status, payload);
-    }
+  if (!SESSION_KEY) {
+    json(res, 500, {
+      ok: false,
+      error: '服务端未配置 SESSION_SECRET 环境变量，请在生产环境变量里添加'
+    });
     return;
   }
 
-  serveStatic(req, res, url);
-});
+  if (rateLimited(clientIp(req))) {
+    json(res, 429, { ok: false, error: '请求过于频繁，请稍后再试' });
+    return;
+  }
+  try {
+    await handleApi(req, res, url);
+  } catch (e) {
+    if (res.headersSent) {
+      try { res.destroy(); } catch (err) { /* ignore */ }
+      return;
+    }
+    const status = e instanceof ApiError && e.status && e.status >= 400 ? e.status : 200;
+    const message = e && e.message ? e.message : '服务器错误';
+    const payload = { ok: false, error: message };
+    if (e && e.code) payload.code = e.code;
+    json(res, status, payload);
+  }
+}
 
-server.listen(PORT, HOST, () => {
-  console.log('夸克/UC 网盘解析已启动：http://' + (HOST === '0.0.0.0' ? 'localhost' : HOST) + ':' + PORT);
-  console.log('按 Ctrl+C 停止');
-});
+/* ------------------------------ 本地服务器 ------------------------------ */
+
+if (require.main === module && !process.env.VERCEL) {
+  const server = http.createServer(async (req, res) => {
+    let url;
+    try {
+      url = new URL(req.url, 'http://localhost');
+    } catch (e) {
+      res.writeHead(400, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end('Bad Request');
+      return;
+    }
+
+    if (url.pathname.startsWith('/api/')) {
+      await handleApiHttp(req, res, url);
+      return;
+    }
+
+    serveStatic(req, res, url);
+  });
+
+  server.listen(PORT, HOST, () => {
+    console.log('夸克/UC 网盘解析已启动：http://' + (HOST === '0.0.0.0' ? 'localhost' : HOST) + ':' + PORT);
+    console.log('按 Ctrl+C 停止');
+  });
+}
 
 process.on('unhandledRejection', (e) => {
   console.error('[unhandledRejection]', e && e.message ? e.message : e);
 });
+
+module.exports = { handleApiHttp, sealState, unsealState };

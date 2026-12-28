@@ -15,7 +15,7 @@
   - 百度：由服务器带正确 UA / Cookie 转发下载，文件名在响应头写入
 - 复制直链：夸克/UC 复制 CDN 直链；百度复制真实 dlink（下载器需把 UA 设为 `pan.baidu.com`），另提供「代理」按钮复制经服务器的下载地址（2 小时内有效）
 - 多线程下载：夸克/UC 提供「多线程」按钮，经服务器用 Range 多连接转发；百度下载默认走服务器多线程（默认 4 连接）。上游不支持 Range 时自动回退单连接
-- 百度登录后可查看 / 复制当前服务器保存的 Cookie（敏感，可一键隐藏清空）
+- 百度登录后可查看 / 复制当前登录态的 Cookie（敏感，可一键隐藏清空）
 - 最近记录、链接参数可收藏/分享
 - 可按 PWA 添加到主屏幕（需要 HTTPS 或 localhost）
 
@@ -56,8 +56,8 @@
 
 存储方式与风险：
 
-- 扫码或粘贴得到的 Cookie 只保存在**当前 Node 服务进程的内存**里，按浏览器会话（`HttpOnly` 的 `pansid` Cookie）关联，不写入磁盘、不打印日志；服务重启后需重新登录。
-- 浏览器页面不会持久化保存 BDUSS（验证成功后会清空输入框）。但登录后「查看 Cookie」会把完整 Cookie 显示在页面上，公共设备上用完请点「隐藏」清空。
+- 扫码或粘贴得到的 Cookie 会以**加密 Cookie**的形式保存在浏览器里（`HttpOnly`，服务端用 `SESSION_SECRET` 加密），不写入服务器磁盘、不打印日志；服务重启或函数实例切换不会导致登录态丢失，默认 2 小时有效。
+- 浏览器页面不会把 BDUSS 写进 `localStorage`（验证成功后输入框会清空）；但登录态会由浏览器 Cookie 保存，公共设备上用完请「清除登录态」。登录后「查看 Cookie」会把完整 Cookie 显示在页面上，公共设备上用完请点「隐藏」清空。
 - **BDUSS 等同于你的百度账号登录凭证**：只能登录到你自己运行的服务里；不要把本站交给不可信的人 / 公共实例。公开部署时应当让每个用户各自扫码或填自己的登录态。
 - 扫码登录时 Cookie 仍会到达你的服务器（用于后续调用网盘接口），并不代表「Cookie 留在手机」。服务器不可信时不要用。
 - 高频或异常使用可能触发百度风控（`errno=-20`）；部署在云服务器 / 异地 IP 时也可能触发额外验证，请适度使用。
@@ -87,14 +87,37 @@ PORT=8080 node server.js
 | --- | --- | --- |
 | `PORT` | `3000` | 监听端口 |
 | `HOST` | `0.0.0.0` | 监听地址，仅本机用可设为 `127.0.0.1` |
+| `SESSION_SECRET` | 本地开发密钥 | 用于加密百度登录态、二维码状态和下载 token。**生产环境（Vercel / Render / `NODE_ENV=production`）必须设置为强随机字符串**，否则接口会报错；本仓库的 `render.yaml` 会自动生成该值 |
 | `BAIDU_STREAM_THREADS` | `4` | 百度下载默认并发连接数（1-8）；设为 `1` 可关闭多线程 |
 | `STREAM_CHUNK_BYTES` | `4194304` | 多线程分片大小（字节，一般不用改） |
 
-## 部署到网站（GitHub + Render）
+## 部署到网站（Vercel / Render）
 
 > **GitHub Pages 不能运行本项目**：本项目包含 Node 后端（官方接口代理、百度扫码登录、下载/多线程转发），GitHub Pages 只能托管静态文件，直接打开页面无法正常解析。
 
-仓库已带 `render.yaml`，可以用 Render Blueprint 部署：
+### 部署到 Vercel
+
+仓库已经适配 Vercel Functions：静态页在 `public/`，API 在 `api/`，`vercel.json` 已配置 Node.js 运行时和 300 秒函数时长。通过 Vercel 的 GitHub 集成导入仓库即可：
+
+1. 登录 [Vercel](https://vercel.com/new)，选择 Import Git Repository，授权并选择 `sanyanla/quark-uc-web`；
+2. 在 Environment Variables 中添加 `SESSION_SECRET`，值用一段足够长的随机字符串（例如 32 字节 hex）；这是加密百度登录态和下载 token 必需的；
+3. Framework Preset 选 **Other**，Output Directory 使用 `public`（`vercel.json` 已指定），Build Command 留空；
+4. 点击 Deploy，完成后访问 Vercel 给出的地址。
+
+公开访问前请知道：
+
+- Vercel Hobby 计划函数最长运行 **300 秒**（Pro 可到 800/1800 秒）。百度下载必须经过服务端代理，超大文件可能触发 504；夸克/UC 的浏览器直链下载通常不受影响。
+- 云端 IP 访问百度/夸克可能触发风控，扫码登录可能要求额外验证；百度风控报错时请重试或换网络。
+- `vercel deploy --temporary` 可以免登录得到临时 URL，但未认领的临时部署约 **1 小时**后会过期；长期使用需要登录 Vercel 并认领。
+- Vercel Hobby 计划仅适合个人/非商业用途。
+
+### 部署到 Render（完整 Node 服务）
+
+如果你需要不受函数时长限制的完整 Node 服务（尤其是百度大文件代理下载），可以用仓库里的 `render.yaml` 走 Render Blueprint：
+
+[![Deploy to Render](https://render.com/images/deploy-to-render-button.svg)](https://render.com/deploy?repo=https://github.com/sanyanla/quark-uc-web)
+
+点击按钮后需要先用 GitHub 登录 Render，并确认创建 Blueprint。也可以手动操作：
 
 1. 登录 [Render](https://render.com)，选择 New → Blueprint，连接 GitHub 仓库 `sanyanla/quark-uc-web`；
 2. Render 会读取 `render.yaml` 创建 Node Web Service；
@@ -102,7 +125,7 @@ PORT=8080 node server.js
 
 注意：
 
-- 免费实例闲置一段时间会休眠；休眠或重启后内存里的百度登录态会清空，需要重新扫码/粘贴 Cookie。
+- 免费实例闲置一段时间会休眠；休眠或重启只会丢失服务端的临时缓存，百度登录态已改为加密 Cookie，会保留到 Cookie 过期（默认 2 小时）。`SESSION_SECRET` 会由 Blueprint 自动生成，不需要手动填写。
 - 部署后的地址默认任何拿到链接的人都能访问，且每个用户使用自己的百度登录态；如果只想自己用，建议加访问控制或放到内网。
 - 也可以用 Railway（仓库含 `Procfile`）或自己的 VPS（见下面「部署到服务器」）。
 
@@ -144,15 +167,15 @@ sudo systemctl reload caddy
 | --- | --- |
 | `GET /api/list?platform=&pwd_id=&passcode=&pdir_fid=` | 取目录列表，`platform` 为 `quark`/`uc`/`baidu`；百度 `pdir_fid` 为目录路径 |
 | `GET /api/link?platform=&pwd_id=&passcode=&pdir_fid=&fid=&fid_token=&name=` | 取直链，返回 `url`、`namedUrl`、`useStream`、`streamPath`、`copyUrl`（真实直链）、`proxyUrl`（代理地址） |
-| `GET /api/stream?t=&threads=` | 按一次性 token 流式下载（支持 Range）；`threads` 2-8 时在服务端用多连接分片拉取，文件名由服务端写入 |
+| `GET /api/stream?t=&threads=` | 按加密 token 流式下载（支持 Range）；`threads` 2-8 时在服务端用多连接分片拉取，文件名由服务端写入 |
 | `POST /api/baidu/qr/start` | 生成百度登录二维码（返回二维码图片 data URL 与有效期） |
-| `GET /api/baidu/qr/poll` | 长轮询扫码状态；成功后自动保存登录态并返回用户名 |
+| `GET /api/baidu/qr/poll` | 长轮询扫码状态；成功后换发登录 Cookie 并返回用户名 |
 | `POST /api/baidu/qr/cancel` | 取消当前二维码登录 |
-| `GET /api/baidu/cookie` | 返回当前会话保存的完整 Cookie（已登录时；页面「查看 Cookie」用的就是它） |
+| `GET /api/baidu/cookie` | 返回当前会话的完整 Cookie（已登录时；页面「查看 Cookie」用的就是它） |
 | `GET/POST/DELETE /api/baidu/session` | 查询 / 手动保存 / 清除百度登录态；POST 体为 `{ "cookie": "BDUSS=...; STOKEN=..." }` |
 | `GET /api/health` | 健康检查 |
 
-内置每 IP 每分钟 240 次请求的限流；stoken 与下载 token 均只在内存保存，服务端不记录请求内容。
+内置每 IP 每分钟 240 次请求的限流（实例级、尽力而为）；stoken 缓存只在当前实例内存中，登录态使用加密 Cookie，下载 token 放在加密查询参数中（2 小时有效），服务端不记录请求内容。
 
 ## 与油猴脚本的差异
 
@@ -189,7 +212,9 @@ npm test           # 前端冒烟测试（模拟接口，覆盖夸克与百度�
 
 ```
 quark-uc-web/
-├── server.js               # Node 后端（官方接口代理 + 静态资源）
+├── server.js               # Node 后端（本地服务与 Vercel Functions 共用）
+├── api/                    # Vercel Functions 路由入口
+├── lib/vercel.js           # Vercel 路由适配
 ├── public/
 │   ├── index.html          # 页面
 │   ├── app.js              # 前端逻辑
@@ -201,6 +226,7 @@ quark-uc-web/
 │   ├── quark-uc-web.service
 │   └── Caddyfile
 ├── Dockerfile
+├── vercel.json             # Vercel 静态目录 + Functions 配置
 ├── render.yaml             # Render Blueprint（网站部署）
 ├── Procfile                # Railway / Heroku 启动命令
 └── package.json
