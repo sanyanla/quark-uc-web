@@ -1,0 +1,19 @@
+{
+  "name": "夸克 / UC / 百度网盘解析",
+  "short_name": "网盘解析",
+  "description": "夸克 / UC / 百度网盘分享链接解析，取文件列表与下载直链。",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f3f5f9",
+  "theme_color": "#2563eb",
+  "lang": "zh-CN",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

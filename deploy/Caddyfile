@@ -1,0 +1,10 @@
+# 把 pan.example.com 改成你自己的域名；Caddy 会自动申请 HTTPS 证书。
+pan.example.com {
+	encode gzip
+	reverse_proxy 127.0.0.1:3000
+
+	# 只给自己用时可打开访问控制（取消注释并修改）：
+	# basic_auth {
+	# 	me $2a$14$REPLACE_WITH_CADDY_HASHED_PASSWORD
+	# }
+}

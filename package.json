@@ -1,0 +1,17 @@
+{
+  "name": "quark-uc-web",
+  "version": "1.5.0",
+  "private": true,
+  "description": "夸克 / UC / 百度网盘分享解析网站（支持扫码登录、Cookie 查看、直链复制与服务器多线程下载）",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/smoke.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "jsdom": "^31.3.0"
+  }
+}

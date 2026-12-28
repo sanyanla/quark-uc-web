@@ -1,0 +1,131 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#2563eb">
+  <meta name="referrer" content="no-referrer">
+  <meta name="description" content="夸克 / UC / 百度网盘分享链接解析，取文件列表与下载直链。">
+  <title>夸克 / UC / 百度网盘解析</title>
+  <link rel="icon" href="/icon.svg" type="image/svg+xml">
+  <link rel="manifest" href="/manifest.webmanifest">
+  <link rel="stylesheet" href="/style.css?v=1.5.0">
+</head>
+<body>
+  <header class="hero">
+    <div class="hero-inner">
+      <div class="logo" aria-hidden="true">
+        <svg viewBox="0 0 48 48" width="40" height="40" fill="none">
+          <rect width="48" height="48" rx="12" fill="rgba(255,255,255,.16)"/>
+          <path d="M14 30a7 7 0 0 1 .6-13.97A9 9 0 0 1 32 17.5a6.5 6.5 0 0 1 1.5 12.85" stroke="#fff" stroke-width="2.6" stroke-linecap="round"/>
+          <path d="M24 24v13m0 0-4.5-4.5M24 37l4.5-4.5" stroke="#fff" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+      </div>
+      <div>
+        <h1>夸克 / UC / 百度网盘解析</h1>
+        <p class="sub">粘贴分享链接，取文件列表与下载直链（百度下载需登录态）</p>
+      </div>
+    </div>
+  </header>
+
+  <main class="wrap">
+    <section class="card input-card">
+      <label class="field-label" for="shareInput">分享链接或整段分享文本</label>
+      <textarea id="shareInput" class="share-input" rows="3" spellcheck="false"
+        placeholder="例：https://pan.quark.cn/s/xxxxxxxx&#10;或整段分享文本，会自动识别链接和提取码"></textarea>
+      <div class="input-row">
+        <div class="pwd-box">
+          <label class="field-label" for="pwdInput">提取码（可选）</label>
+          <input id="pwdInput" class="pwd-input" type="text" maxlength="16"
+            autocomplete="off" spellcheck="false" placeholder="自动识别">
+        </div>
+        <button id="parseBtn" class="btn primary" type="button">解析</button>
+      </div>
+      <div id="recentWrap" class="recent" hidden>
+        <span class="recent-label">最近</span>
+        <div id="recentList" class="recent-list"></div>
+      </div>
+    </section>
+
+    <section id="resultCard" class="card result-card" hidden>
+      <div class="result-head">
+        <div id="crumb" class="crumb"></div>
+        <button id="homeBtn" class="btn ghost tiny" type="button" hidden>换一个</button>
+      </div>
+
+      <div id="baiduAuth" class="baidu-auth" hidden>
+        <div class="baidu-auth-head">
+          <span class="auth-title">百度网盘登录态</span>
+          <span id="baiduAuthStatus" class="auth-status off">未连接</span>
+          <span class="auth-head-spacer"></span>
+          <button id="baiduRevealBtn" class="btn ghost tiny" type="button" hidden>查看 Cookie</button>
+          <button id="baiduAuthToggle" class="btn ghost tiny" type="button">填写</button>
+        </div>
+        <div id="baiduAuthBody" class="baidu-auth-body" hidden>
+          <div class="auth-tabs">
+            <button id="baiduTabQr" class="auth-tab active" type="button">扫码登录</button>
+            <button id="baiduTabCookie" class="auth-tab" type="button">粘贴 Cookie</button>
+          </div>
+
+          <div id="baiduQrPane" class="auth-pane">
+            <div class="qr-wrap">
+              <img id="baiduQrImg" class="qr-img" alt="百度网盘登录二维码" hidden>
+              <div id="baiduQrPlaceholder" class="qr-placeholder">
+                点击「生成二维码」后用百度网盘 App 扫码；同一台手机可先保存二维码，
+                再到 App 的「扫一扫 → 相册」识别
+              </div>
+            </div>
+            <div id="baiduQrStatus" class="qr-status">
+              扫码确认后自动保存登录态（仅本机服务内存），二维码约 2 分钟有效
+            </div>
+            <div class="auth-actions">
+              <button id="baiduQrStart" class="btn primary tiny" type="button">生成二维码</button>
+              <button id="baiduQrSave" class="btn ghost tiny" type="button" hidden>保存二维码</button>
+            </div>
+          </div>
+
+          <div id="baiduCookiePane" class="auth-pane" hidden>
+            <p class="auth-hint">
+              在电脑浏览器登录 pan.baidu.com 后按
+              F12 → Application/存储 → Cookie，复制 <code>BDUSS</code> 和 <code>STOKEN</code>，
+              按 <code>BDUSS=...; STOKEN=...</code> 粘贴。Cookie 只保存在本机服务内存，不写磁盘。
+            </p>
+            <textarea id="baiduCookie" class="cookie-input" rows="3" spellcheck="false"
+              autocomplete="off" placeholder="BDUSS=...; STOKEN=..."></textarea>
+            <div class="auth-actions">
+              <button id="baiduSave" class="btn primary tiny" type="button">保存并验证</button>
+              <button id="baiduClear" class="btn ghost tiny" type="button">清除登录态</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="baiduCookieBox" class="cookie-box" hidden>
+          <div class="cookie-box-head">
+            <span class="cookie-box-title">当前登录 Cookie（敏感）</span>
+            <button id="baiduCookieCopy" class="btn ghost tiny" type="button">复制</button>
+            <button id="baiduCookieHide" class="btn ghost tiny" type="button">隐藏</button>
+          </div>
+          <textarea id="baiduCookieView" class="cookie-input" rows="4" readonly
+            spellcheck="false" autocomplete="off"></textarea>
+          <p class="auth-hint cookie-warn">
+            BDUSS 等同于百度账号登录凭证，请勿分享给他人；用完可点「隐藏」清空。
+          </p>
+        </div>
+      </div>
+
+      <div id="notice" class="notice" hidden></div>
+      <div id="status" class="status" hidden></div>
+      <div id="fileList" class="file-list"></div>
+    </section>
+
+    <p class="footnote">
+      只请求夸克 / UC / 百度官方接口，不经过第三方解析服务。夸克、UC 免登录；
+      百度网盘可扫码登录自动获取登录态（也可手动粘贴 Cookie），下载直链经本站服务器转发。
+      提取码、链接与登录态仅在你本机浏览器和本站服务之间传递。直链有时效，请尽快使用。
+    </p>
+  </main>
+
+  <div id="toast" class="toast" role="status" aria-live="polite"></div>
+  <script src="/app.js?v=1.5.0"></script>
+</body>
+</html>
