@@ -1024,6 +1024,7 @@ async function baiduEnsureFolder(cookie, bdstoken, folderPath) {
     isdir: '1',
     size: '',
     block_list: '[]',
+    rtype: '3',
     method: 'post',
     dataType: 'json'
   });
@@ -1067,6 +1068,59 @@ async function baiduOwnList(dir, cookie, bdstoken) {
   const data = r.data;
   if (!data || Number(data.errno) !== 0) return [];
   return Array.isArray(data.list) ? data.list : [];
+}
+
+async function baiduVerifyRandsk(token, passcode, bdstoken, cookie) {
+  const raw = String(token || '');
+  const surl = raw.startsWith('1') ? raw.slice(1) : raw;
+  const params = new URLSearchParams({
+    surl,
+    bdstoken: String(bdstoken || ''),
+    t: String(Date.now()),
+    channel: 'chunlei',
+    web: '1',
+    app_id: '250528',
+    clienttype: '0'
+  });
+  const logid = baiduLogid(cookie);
+  if (logid) params.set('logid', logid);
+  const body = new URLSearchParams({
+    pwd: passcode || '',
+    vcode: '',
+    vcode_str: ''
+  });
+  const r = await rawRequest({
+    method: 'POST',
+    url: BAIDU_BASE + '/share/verify?' + params.toString(),
+    headers: {
+      'Cookie': cookie,
+      'User-Agent': BAIDU_API_UA,
+      'Referer': BAIDU_BASE + '/share/init?surl=' + surl,
+      'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8',
+      'Accept': 'application/json, text/plain, */*'
+    },
+    body: body.toString()
+  });
+  const data = r.data;
+  if (!data) throw new ApiError('百度提取码校验接口返回异常（HTTP ' + r.status + '）');
+  if (data.errno != null && Number(data.errno) !== 0) {
+    if (isBaiduLoginError(data)) {
+      throw baiduLoginError('百度网盘登录态已失效，请重新登录后再试');
+    }
+    const errno = Number(data.errno);
+    const text = baiduErrorText(data);
+    if (errno === -9 || errno === -12) {
+      throw new ApiError('百度提取码校验失败，请确认提取码后重试');
+    }
+    if (errno === 105 || errno === -62 || /风控|限流|验证码/.test(text)) {
+      throw new ApiError('百度提取码校验触发风控/验证码，请过几分钟再试');
+    }
+    throw new ApiError('百度提取码校验失败（errno=' + data.errno +
+      (text ? '，' + text : '') + '）');
+  }
+  const randsk = String(data.randsk || '').trim();
+  if (!randsk) throw new ApiError('百度未返回分享校验信息，请重新解析分享链接');
+  try { return decodeURIComponent(randsk); } catch (e) { return randsk; }
 }
 
 async function baiduTransferShareFile(opts) {
@@ -1162,7 +1216,17 @@ async function baiduOwnDlink(fsId, cookie, bdstoken) {
 }
 
 async function baiduTransferAndDlink(opts) {
-  const { cookie, shareCookie, bdstoken, shareId, uk, seckey, fsId, name, size } = opts;
+  const { cookie, shareCookie, bdstoken, token, passcode, shareId, uk,
+    seckey, fsId, name, size } = opts;
+  let authCookie = shareCookie;
+  let transferSeckey = seckey;
+  if (passcode) {
+    // 转存必须使用 /share/verify 返回的 randsk 作为 BDCLND（旧值必须先移除）。
+    const verifyCookie = baiduSetCookieValue(shareCookie, 'BDCLND', '');
+    const randsk = await baiduVerifyRandsk(token, passcode, bdstoken, verifyCookie);
+    authCookie = baiduSetCookieValue(shareCookie, 'BDCLND', randsk);
+    transferSeckey = randsk;
+  }
   let toDir = BAIDU_TRANSFER_DIR;
   let transferDir = toDir;
   let folderOk = false;
@@ -1176,11 +1240,11 @@ async function baiduTransferAndDlink(opts) {
     transferDir = '/';
   }
   const transferred = await baiduTransferShareFile({
-    cookie: shareCookie,
+    cookie: authCookie,
     bdstoken,
     shareId,
     uk,
-    seckey,
+    seckey: transferSeckey,
     fsId,
     toDir
   });
@@ -1236,6 +1300,8 @@ async function resolveBaiduDownload(opts) {
       cookie,
       shareCookie,
       bdstoken: tpl.bdstoken,
+      token,
+      passcode,
       shareId: listing.shareid,
       uk: listing.uk,
       seckey: listing.seckey,
