@@ -648,7 +648,7 @@ function baiduListError(data, passcode) {
   return new ApiError('百度网盘解析失败（errno=' + errno + '）');
 }
 
-async function baiduWxlistPage(token, passcode, dir, page) {
+async function baiduWxlistPage(token, passcode, dir, page, cookie) {
   const form = new URLSearchParams({
     shorturl: token,
     dir: dir || '',
@@ -658,15 +658,18 @@ async function baiduWxlistPage(token, passcode, dir, page) {
     num: '1000',
     order: 'time'
   });
+  const headers = {
+    'User-Agent': BAIDU_WXLIST_UA,
+    'Referer': BAIDU_BASE + '/disk/home',
+    'Content-Type': 'application/x-www-form-urlencoded',
+    'Accept': 'application/json, text/plain, */*'
+  };
+  // 百度现在对部分分享的目录接口也要求登录态；有会话时必须带上 Cookie。
+  if (cookie) headers['Cookie'] = cookie;
   const res = await fetch(BAIDU_BASE +
     '/share/wxlist?channel=weixin&version=2.2.2&clienttype=25&web=1', {
     method: 'POST',
-    headers: {
-      'User-Agent': BAIDU_WXLIST_UA,
-      'Referer': BAIDU_BASE + '/disk/home',
-      'Content-Type': 'application/x-www-form-urlencoded',
-      'Accept': 'application/json, text/plain, */*'
-    },
+    headers,
     body: form.toString(),
     signal: AbortSignal.timeout(REQUEST_TIMEOUT)
   });
@@ -687,12 +690,12 @@ async function baiduWxlistPage(token, passcode, dir, page) {
   return { data, cookieAdd };
 }
 
-async function baiduWxlistAll(token, passcode, dir) {
+async function baiduWxlistAll(token, passcode, dir, cookie) {
   let info = {};
   let cookieAdd = '';
   const rows = [];
   for (let page = 1; page <= 20; page++) {
-    const r = await baiduWxlistPage(token, passcode, dir, page);
+    const r = await baiduWxlistPage(token, passcode, dir, page, cookie);
     const data = r.data;
     if (data.errno != null && data.errno !== 0) throw baiduListError(data, passcode);
     const node = data.data || {};
@@ -734,8 +737,8 @@ function baiduRowsToFiles(rows, parentDir) {
   return out;
 }
 
-async function baiduList(token, passcode, dir) {
-  const r = await baiduWxlistAll(token, passcode, dir);
+async function baiduList(token, passcode, dir, cookie) {
+  const r = await baiduWxlistAll(token, passcode, dir, cookie);
   const info = r.info || {};
   return {
     files: baiduRowsToFiles(r.rows, dir),
@@ -979,7 +982,7 @@ async function baiduSharedownload(opts) {
     }
     if (errno === 118 && !refreshedSeckey) {
       refreshedSeckey = true;
-      const fresh = await baiduList(token, passcode, '');
+      const fresh = await baiduList(token, passcode, '', cookie);
       seckey = fresh.seckey || seckey;
       continue;
     }
@@ -1002,7 +1005,7 @@ async function resolveBaiduDownload(opts) {
   const { pwdId, passcode, pdirFid, fsId, cookie } = opts;
   const token = baiduToken(pwdId);
   const dir = baiduDir(pdirFid);
-  const listing = await baiduList(token, passcode, dir);
+  const listing = await baiduList(token, passcode, dir, cookie);
   const fsKey = String(fsId);
   if (!listing.files.some((f) => !f.dir && f.fid === fsKey)) {
     throw new ApiError('文件不存在或分享内容已变化，请重新解析后再试');
@@ -1589,7 +1592,10 @@ async function handleApi(req, res, url) {
       return json(res, 400, { ok: false, error: '目录 ID 格式错误' });
     }
     if (sp.platform === 'baidu') {
-      const listing = await baiduList(baiduToken(sp.pwdId), sp.passcode, baiduDir(pdirFid));
+      const sess = baiduSessionFromReq(req);
+      const listing = await baiduList(
+        baiduToken(sp.pwdId), sp.passcode, baiduDir(pdirFid), sess ? sess.cookie : ''
+      );
       return json(res, 200, { ok: true, files: listing.files, title: listing.title });
     }
     const client = makeClient(sp.platform, sp.pwdId, sp.passcode);
