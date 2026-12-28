@@ -450,6 +450,14 @@ function namedDirectUrl(url, filename) {
   return '';
 }
 
+// 部分手机浏览器的下载管理器会带上本站 Referer，而夸克/UC CDN 会按 Referer
+// 返回 403。对这种浏览器，主下载改走服务器代理（与“多线程”同一通道），
+// 普通浏览器仍保留 CDN 直链。
+function preferServerDownload(req) {
+  const ua = String(req.headers['user-agent'] || '');
+  return /(MQQBrowser|QQBrowser|QBWebView|QQ\/|UCBrowser|UCWEB|Quark|BaiduBrowser|BaiduBoxApp|baiduboxapp|MicroMessenger|SogouMobileBrowser|VivoBrowser|MiuiBrowser|HuaweiBrowser|HeyTapBrowser|OPPOBrowser)/i.test(ua);
+}
+
 /* ------------------------------ 参数校验 ------------------------------ */
 
 function readShareParams(q) {
@@ -1645,6 +1653,7 @@ async function handleApi(req, res, url) {
     const rawUrl = await resolveWithRefresh(client,
       { fid: p.fid, token: p.fidToken, name: p.name }, p.pdirFid);
     const namedUrl = namedDirectUrl(rawUrl, p.name);
+    const proxyPreferred = preferServerDownload(req);
     const streamPath = makeStreamToken({
       url: rawUrl,
       name: p.name,
@@ -1653,15 +1662,18 @@ async function handleApi(req, res, url) {
       referer: client.referer,
       cookie: ''
     });
+    const downloadStreamPath = proxyPreferred
+      ? streamPath + (streamPath.indexOf('?') >= 0 ? '&' : '?') + 'threads=4'
+      : streamPath;
     return json(res, 200, {
       ok: true,
       url: rawUrl,
       namedUrl: namedUrl || rawUrl,
       named: !!namedUrl,
-      useStream: false,
-      streamPath,
+      useStream: proxyPreferred,
+      streamPath: downloadStreamPath,
       copyUrl: rawUrl,
-      proxyUrl: streamPath,
+      proxyUrl: downloadStreamPath,
       name: p.name
     });
   }

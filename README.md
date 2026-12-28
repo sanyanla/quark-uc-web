@@ -2,7 +2,7 @@
 
 把油猴脚本做成了网站：粘贴分享链接或整段分享文本，获取文件列表与下载直链。
 
-> 线上部署：<https://rushing-quartz-p6nekvr-sanyans-projects-357bfde9.vercel.app>
+> 线上部署：<https://pan.三言.中国>（备用：<https://rushing-quartz-p6nekvr-sanyans-projects-357bfde9.vercel.app>）
 
 - 夸克、UC：全程匿名，不需要登录
 - 百度：浏览目录匿名可用，**下载需要登录态**——页面里支持扫码登录自动获取 Cookie，也支持手动粘贴（详见下文）
@@ -13,7 +13,7 @@
 - 自动识别链接里的 `?pwd=` 以及文本中的「提取码：xxxx」
 - 文件夹逐层浏览（百度目录按路径解析）
 - 下载：
-  - 夸克 / UC：直链带 `filename` 参数，浏览器直接保存为正确文件名
+  - 夸克 / UC：普通浏览器走 CDN 直链（带 `filename` 参数，浏览器保存为正确文件名）；QQ / UC / 夸克等自带下载器会带本站 Referer，夸克 CDN 会返回 403，此时主下载按钮自动改用服务器代理（4 线程），仍可用「复制」取直链
   - 百度：由服务器带正确 UA / Cookie 转发下载，文件名在响应头写入
 - 复制直链：夸克/UC 复制 CDN 直链；百度复制真实 dlink（下载器需把 UA 设为 `pan.baidu.com`），另提供「代理」按钮复制经服务器的下载地址（2 小时内有效）
 - 多线程下载：夸克/UC 提供「多线程」按钮，经服务器用 Range 多连接转发；百度下载默认走服务器多线程（默认 4 连接）。上游不支持 Range 时自动回退单连接
@@ -231,5 +231,20 @@ quark-uc-web/
 ├── vercel.json             # Vercel 静态目录 + Functions 配置
 ├── render.yaml             # Render Blueprint（网站部署）
 ├── Procfile                # Railway / Heroku 启动命令
+├── LICENSE                 # GNU AGPL-3.0
 └── package.json
 ```
+
+## 开源协议
+
+本项目采用 **GNU Affero General Public License v3.0（AGPL-3.0-only）**，详见 [LICENSE](LICENSE)。
+
+AGPL-3.0 是带有网络使用条款的强 copyleft 许可：如果你修改本项目后通过网站或其他网络服务向用户提供，需要向这些用户提供对应的完整源码。当前仓库已公开在 GitHub，部署时建议保留本仓库链接。
+
+许可范围说明：
+
+- 项目内第三方测试依赖 `jsdom` 采用 MIT 许可；
+- 夸克 / UC / 百度等外部服务与接口归各自服务提供方所有；
+- 请仅对你拥有或获得合法授权的分享链接使用本项目。
+
+Copyright (c) 2024-2026 sanyanla

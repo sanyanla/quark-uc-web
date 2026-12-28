@@ -3,6 +3,7 @@
   "version": "1.6.0",
   "private": true,
   "description": "夸克 / UC / 百度网盘分享解析网站（支持扫码登录、Cookie 查看、直链复制与服务器多线程下载）",
+  "license": "AGPL-3.0-only",
   "main": "server.js",
   "scripts": {
     "start": "node server.js",
