@@ -364,7 +364,7 @@
       return;
     }
     var hint = state.platform === 'baidu'
-      ? '；复制直链需下载器 UA=pan.baidu.com；下载默认多线程经服务器转发' : '';
+      ? '；大文件/受限文件会自动转存到网盘后再下载；下载默认多线程经服务器转发' : '';
     showStatus('共 ' + files.length + ' 项，点文件夹进入，点文件下载' + hint, true);
     files.forEach(function (f) {
       var row = document.createElement('div');
@@ -444,7 +444,10 @@
     api('/api/link', linkParams(f)).then(function (data) {
       if (data.useStream) {
         triggerDownload(data.streamPath, data.name || f.name);
-        toast('已开始下载（服务器多线程转发）：' + (data.name || f.name));
+        var transferNote = data.transferred
+          ? '已转存到你的网盘' + (data.transferDir ? '（' + data.transferDir + '）' : '') + '，'
+          : '';
+        toast(transferNote + '已开始下载（服务器多线程转发）：' + (data.name || f.name));
       } else {
         triggerDownload(data.namedUrl || data.url, data.name || f.name);
         toast('已开始下载：' + (data.name || f.name));
@@ -472,7 +475,8 @@
         if (isProxy) {
           msg = '已复制代理下载地址（需本服务在线，2 小时内有效）';
         } else if (state.platform === 'baidu') {
-          msg = '百度直链已复制（下载器 UA 需设为 pan.baidu.com，有时效）';
+          msg = (data.transferred ? '已转存到网盘；' : '') +
+            '百度直链已复制（下载器 UA 需设为 ' + (data.copyUa || 'pan.baidu.com') + '，有时效）';
         } else {
           msg = '直链已复制（有时效，尽快使用）';
         }
@@ -497,7 +501,8 @@
       if (target.charAt(0) === '/') target = location.origin + target;
       return copyText(target).then(function (ok) {
         toast(ok
-          ? '代理下载地址已复制（需本服务在线，2 小时内有效）'
+          ? (data.transferred ? '已转存到网盘；' : '') +
+            '代理下载地址已复制（需本服务在线，2 小时内有效）'
           : '复制失败，请手动复制：' + target);
       });
     }).catch(function (e) {

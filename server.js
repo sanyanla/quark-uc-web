@@ -533,6 +533,9 @@ const BAIDU_API_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
   '(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36';
 const BAIDU_WXLIST_UA = 'netdisk';
 const BAIDU_DL_UA = 'pan.baidu.com';
+// 转存到个人网盘后，filemetas 返回的 dlink 需要百度客户端 UA。
+const BAIDU_OWN_DL_UA = 'netdisk;12.24.6;piano;android-android;16;JSbridge4.4.0;jointBridge;1.1.0';
+const BAIDU_TRANSFER_DIR = '/来自分享';
 const BAIDU_SESSION_TTL = 2 * 60 * 60 * 1000;
 const STREAM_TOKEN_TTL = 2 * 60 * 60 * 1000;
 const BAIDU_SESSION_COOKIE = 'pansess';
@@ -993,7 +996,8 @@ async function baiduSharedownload(opts) {
     }
     if ((errno == null || errno === 0) && !entry) {
       if (typeof list === 'string') {
-        throw new ApiError('该文件过大或受限制，百度要求先转存到网盘后再下载');
+        throw new ApiError('该文件过大或受限制，百度要求先转存到网盘后再下载',
+          200, 'BAIDU_NEED_TRANSFER');
       }
       throw new ApiError('百度没有返回下载直链，请稍后重试或重新解析');
     }
@@ -1002,28 +1006,251 @@ async function baiduSharedownload(opts) {
   throw baiduDownloadError(last || {});
 }
 
+function baiduOwnApiHeaders(cookie, referer, contentType) {
+  const headers = {
+    'Cookie': cookie,
+    'User-Agent': BAIDU_API_UA,
+    'Referer': referer || (BAIDU_BASE + '/disk/main'),
+    'Accept': 'application/json, text/plain, */*'
+  };
+  if (contentType) headers['Content-Type'] = contentType;
+  return headers;
+}
+
+async function baiduEnsureFolder(cookie, bdstoken, folderPath) {
+  if (!bdstoken) return false;
+  const body = new URLSearchParams({
+    path: folderPath,
+    isdir: '1',
+    size: '',
+    block_list: '[]',
+    method: 'post',
+    dataType: 'json'
+  });
+  const query = new URLSearchParams({
+    a: 'commit',
+    channel: 'chunlei',
+    web: '1',
+    app_id: '250528',
+    clienttype: '0',
+    bdstoken
+  });
+  const r = await rawRequest({
+    method: 'POST',
+    url: BAIDU_BASE + '/api/create?' + query.toString(),
+    headers: baiduOwnApiHeaders(cookie, BAIDU_BASE + '/disk/main',
+      'application/x-www-form-urlencoded; charset=UTF-8'),
+    body: body.toString()
+  });
+  const data = r.data;
+  const errno = data && Number(data.errno);
+  return !!data && (errno === 0 || errno === -8);
+}
+
+async function baiduOwnList(dir, cookie, bdstoken) {
+  const params = new URLSearchParams({
+    clienttype: '0',
+    app_id: '250528',
+    web: '1',
+    order: 'time',
+    desc: '1',
+    showempty: '0',
+    page: '1',
+    num: '1000',
+    dir
+  });
+  if (bdstoken) params.set('bdstoken', bdstoken);
+  const r = await rawRequest({
+    url: BAIDU_BASE + '/api/list?' + params.toString(),
+    headers: baiduOwnApiHeaders(cookie, BAIDU_BASE + '/disk/main')
+  });
+  const data = r.data;
+  if (!data || Number(data.errno) !== 0) return [];
+  return Array.isArray(data.list) ? data.list : [];
+}
+
+async function baiduTransferShareFile(opts) {
+  const { cookie, bdstoken, shareId, uk, seckey, fsId, toDir } = opts;
+  let authCookie = cookie;
+  if (seckey && !baiduCookieValue(authCookie, 'BDCLND')) {
+    authCookie = baiduSetCookieValue(authCookie, 'BDCLND', seckey);
+  }
+  const query = new URLSearchParams({
+    shareid: String(shareId),
+    from: String(uk),
+    channel: 'chunlei',
+    sekey: seckey || '',
+    ondup: 'newcopy',
+    web: '1',
+    app_id: '250528',
+    bdstoken: String(bdstoken || ''),
+    clienttype: '0'
+  });
+  const body = new URLSearchParams({
+    fsidlist: JSON.stringify([String(fsId)]),
+    path: toDir
+  });
+  const r = await rawRequest({
+    method: 'POST',
+    url: BAIDU_BASE + '/share/transfer?' + query.toString(),
+    headers: Object.assign(baiduOwnApiHeaders(authCookie, BAIDU_BASE + '/s/',
+      'application/x-www-form-urlencoded; charset=UTF-8'), { 'Origin': BAIDU_BASE }),
+    body: body.toString()
+  });
+  const data = r.data;
+  if (!data) throw new ApiError('百度转存接口返回异常（HTTP ' + r.status + '）');
+  if (data.errno != null && Number(data.errno) !== 0) {
+    if (isBaiduLoginError(data)) {
+      throw baiduLoginError('百度网盘登录态已失效，请重新登录后再试');
+    }
+    const text = baiduErrorText(data);
+    const errno = Number(data.errno);
+    if (errno === 105 || /风控|限流/.test(text)) {
+      throw new ApiError('百度自动转存触发风控限流，请过几分钟再试');
+    }
+    if (errno === 12) {
+      throw new ApiError('百度要求完成验证后才能转存，请稍后重试或先在百度网盘网页完成验证');
+    }
+    if (errno === -8) {
+      throw new ApiError('自动转存失败：目标目录已有同名文件');
+    }
+    throw new ApiError('自动转存到百度网盘失败（errno=' + data.errno +
+      (text ? '，' + text : '') + '）');
+  }
+  const list = (data.extra && Array.isArray(data.extra.list)) ? data.extra.list
+    : (Array.isArray(data.list) ? data.list : (Array.isArray(data.info) ? data.info : []));
+  const first = list[0] || {};
+  const newFsId = String(first.to_fs_id || first.to_fsid || first.fs_id || first.toFsid || '').trim();
+  const to = String(first.to || first.path || '').trim();
+  return { fsId: newFsId, to };
+}
+
+async function baiduOwnDlink(fsId, cookie, bdstoken) {
+  const params = new URLSearchParams({
+    dlink: '1',
+    fsids: JSON.stringify([String(fsId)]),
+    clienttype: '0',
+    app_id: '250528',
+    web: '1'
+  });
+  if (bdstoken) params.set('bdstoken', bdstoken);
+  const r = await rawRequest({
+    url: BAIDU_BASE + '/api/filemetas?' + params.toString(),
+    headers: baiduOwnApiHeaders(cookie, BAIDU_BASE + '/disk/main')
+  });
+  const data = r.data;
+  if (!data) throw new ApiError('百度文件信息接口返回异常（HTTP ' + r.status + '）');
+  if (data.errno != null && Number(data.errno) !== 0) {
+    if (isBaiduLoginError(data)) {
+      throw baiduLoginError('百度网盘登录态已失效，请重新登录后再试');
+    }
+    const text = baiduErrorText(data);
+    throw new ApiError('获取转存文件下载地址失败（errno=' + data.errno +
+      (text ? '，' + text : '') + '）');
+  }
+  const info = Array.isArray(data.info) ? data.info
+    : (Array.isArray(data.list) ? data.list : []);
+  let dlink = info[0] && info[0].dlink;
+  if (Array.isArray(dlink)) {
+    const first = dlink[0];
+    dlink = first && first.dlink ? first.dlink : first;
+  }
+  dlink = String(dlink || '').trim().replace(/&amp;/g, '&');
+  if (!dlink) throw new ApiError('百度没有返回转存文件的下载地址，请稍后再试');
+  if (dlink.startsWith('//')) dlink = 'https:' + dlink;
+  return dlink;
+}
+
+async function baiduTransferAndDlink(opts) {
+  const { cookie, shareCookie, bdstoken, shareId, uk, seckey, fsId, name, size } = opts;
+  let toDir = BAIDU_TRANSFER_DIR;
+  let transferDir = toDir;
+  let folderOk = false;
+  try {
+    folderOk = await baiduEnsureFolder(cookie, bdstoken, toDir);
+  } catch (e) {
+    folderOk = false;
+  }
+  if (!folderOk) {
+    toDir = '/';
+    transferDir = '/';
+  }
+  const transferred = await baiduTransferShareFile({
+    cookie: shareCookie,
+    bdstoken,
+    shareId,
+    uk,
+    seckey,
+    fsId,
+    toDir
+  });
+  let newFsId = transferred.fsId;
+  if (!newFsId) {
+    const rows = await baiduOwnList(toDir, cookie, bdstoken);
+    const match = rows.find((row) => {
+      if (!row || String(row.isdir) === '1') return false;
+      if (transferred.to && String(row.path || '') === transferred.to) return true;
+      if (String(row.server_filename || '') !== String(name || '')) return false;
+      if (Number.isFinite(size) && size >= 0 && Number(row.size) !== size) return false;
+      return true;
+    });
+    if (!match) {
+      throw new ApiError('已提交转存，但未找到转存后的文件，请重新点击下载');
+    }
+    newFsId = String(match.fs_id || '');
+  }
+  if (!newFsId) {
+    throw new ApiError('已提交转存，但未找到转存后的文件，请重新点击下载');
+  }
+  const dlink = await baiduOwnDlink(newFsId, cookie, bdstoken);
+  return { url: dlink, fsId: newFsId, transferDir };
+}
+
 async function resolveBaiduDownload(opts) {
   const { pwdId, passcode, pdirFid, fsId, cookie } = opts;
   const token = baiduToken(pwdId);
   const dir = baiduDir(pdirFid);
   const listing = await baiduList(token, passcode, dir, cookie);
   const fsKey = String(fsId);
-  if (!listing.files.some((f) => !f.dir && f.fid === fsKey)) {
+  const target = listing.files.find((f) => !f.dir && f.fid === fsKey);
+  if (!target) {
     throw new ApiError('文件不存在或分享内容已变化，请重新解析后再试');
   }
   const tpl = await baiduSessionInfo(cookie);
   const shareCookie = baiduMergeCookies(cookie, listing.cookieAdd);
-  const dlink = await baiduSharedownload({
-    token,
-    passcode,
-    cookie: shareCookie,
-    fsId: fsKey,
-    shareId: listing.shareid,
-    uk: listing.uk,
-    seckey: listing.seckey,
-    bdstoken: tpl.bdstoken
-  });
-  return { url: dlink, username: tpl.username };
+  try {
+    const dlink = await baiduSharedownload({
+      token,
+      passcode,
+      cookie: shareCookie,
+      fsId: fsKey,
+      shareId: listing.shareid,
+      uk: listing.uk,
+      seckey: listing.seckey,
+      bdstoken: tpl.bdstoken
+    });
+    return { url: dlink, username: tpl.username, ua: BAIDU_DL_UA, transferred: false };
+  } catch (e) {
+    if (!(e && e.code === 'BAIDU_NEED_TRANSFER')) throw e;
+    const result = await baiduTransferAndDlink({
+      cookie,
+      shareCookie,
+      bdstoken: tpl.bdstoken,
+      shareId: listing.shareid,
+      uk: listing.uk,
+      seckey: listing.seckey,
+      fsId: fsKey,
+      name: target.name,
+      size: target.size
+    });
+    return {
+      url: result.url,
+      username: tpl.username,
+      ua: BAIDU_OWN_DL_UA,
+      transferred: true,
+      transferDir: result.transferDir
+    };
+  }
 }
 
 function baiduSessionFromReq(req) {
@@ -1620,11 +1847,12 @@ async function handleApi(req, res, url) {
       });
       // 百度 dlink 绑定账号且要求特定 UA，浏览器直连会失败，统一走服务器代理；
       // 代理地址用一次性 token，不暴露 Cookie / dlink。
+      const streamUa = resolved.ua || BAIDU_DL_UA;
       const streamPath = makeStreamToken({
         url: resolved.url,
         name: p.name,
         platform: 'baidu',
-        ua: BAIDU_DL_UA,
+        ua: streamUa,
         referer: BAIDU_BASE + '/',
         cookie: sess.cookie
       });
@@ -1636,6 +1864,9 @@ async function handleApi(req, res, url) {
         useStream: true,
         streamPath,
         copyUrl: resolved.url,
+        copyUa: streamUa,
+        transferred: !!resolved.transferred,
+        transferDir: resolved.transferDir || '',
         proxyUrl: streamPath,
         name: p.name
       });
