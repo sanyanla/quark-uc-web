@@ -1922,18 +1922,21 @@ async function handleApi(req, res, url) {
         referer: BAIDU_BASE + '/',
         cookie: sess.cookie
       });
+      // 百度对服务端并发的 Range 分片较敏感，主下载与“代理”统一单连接转发。
+      const downloadStreamPath = streamPath +
+        (streamPath.indexOf('?') >= 0 ? '&' : '?') + 'threads=1';
       return json(res, 200, {
         ok: true,
         url: resolved.url,
         namedUrl: resolved.url,
         named: false,
         useStream: true,
-        streamPath,
+        streamPath: downloadStreamPath,
         copyUrl: resolved.url,
         copyUa: streamUa,
         transferred: !!resolved.transferred,
         transferDir: resolved.transferDir || '',
-        proxyUrl: streamPath,
+        proxyUrl: downloadStreamPath,
         name: p.name
       });
     }
@@ -2052,6 +2055,9 @@ async function handleApi(req, res, url) {
     let threads = Number.isFinite(threadsRaw) && threadsRaw >= 1
       ? Math.floor(threadsRaw) : defaultThreads;
     threads = Math.max(1, Math.min(STREAM_MAX_THREADS, threads));
+    // 百度 CDN 对服务端并发 Range 分片不稳定；无论旧代理地址里带了几个
+    // threads 参数，百度文件都统一切回单连接，保证能真正下载。
+    if (item.platform === 'baidu') threads = 1;
 
     if (threads > 1) {
       try {
@@ -2084,7 +2090,7 @@ async function handleApi(req, res, url) {
       'Content-Disposition': "attachment; filename*=UTF-8''" + encodeURIComponent(item.name),
       'Cache-Control': 'no-store'
     };
-    for (const h of ['content-range', 'accept-ranges', 'last-modified', 'etag']) {
+    for (const h of ['content-length', 'content-range', 'accept-ranges', 'last-modified', 'etag']) {
       const v = up.headers.get(h);
       if (v) outHeaders[h] = v;
     }

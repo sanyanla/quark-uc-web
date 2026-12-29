@@ -364,7 +364,7 @@
       return;
     }
     var hint = state.platform === 'baidu'
-      ? '；大文件/受限文件会自动转存到网盘后再下载；下载默认多线程经服务器转发' : '';
+      ? '；大文件/受限文件会自动转存到网盘后再下载；下载经服务器转发' : '';
     showStatus('共 ' + files.length + ' 项，点文件夹进入，点文件下载' + hint, true);
     files.forEach(function (f) {
       var row = document.createElement('div');
@@ -402,7 +402,7 @@
         dlBtn.className = 'act primary';
         dlBtn.textContent = '下载';
         dlBtn.title = state.platform === 'baidu'
-          ? '经服务器多线程转发（需要百度登录态）' : '下载';
+          ? '经服务器转发（需要百度登录态）' : '下载';
         dlBtn.onclick = function () { handleDownload(f, dlBtn); };
 
         var cpBtn = document.createElement('button');
@@ -447,7 +447,7 @@
         var transferNote = data.transferred
           ? '已转存到你的网盘' + (data.transferDir ? '（' + data.transferDir + '）' : '') + '，'
           : '';
-        toast(transferNote + '已开始下载（服务器多线程转发）：' + (data.name || f.name));
+        toast(transferNote + '已开始下载（服务器转发）：' + (data.name || f.name));
       } else {
         triggerDownload(data.namedUrl || data.url, data.name || f.name);
         toast('已开始下载：' + (data.name || f.name));
